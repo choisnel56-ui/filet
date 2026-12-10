@@ -49,6 +49,8 @@ apprendre comment fonctionne un réseau.
 Filet apparaît ensuite dans le menu Démarrer (et sur le bureau si vous l'avez
 choisi). Il se désinstalle depuis **Paramètres → Applications**.
 
+![Filet sous Windows 11 : les sites contactés (nom SNI) et le détail d'un paquet](captures-ecran/windows.png)
+
 Le programme Windows est fabriqué et testé automatiquement par GitHub à chaque
 modification (voir `.github/workflows/windows.yml`).
 
