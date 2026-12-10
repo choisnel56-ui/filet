@@ -1,0 +1,73 @@
+name: Programme Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Numéro de version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="0.1.$GITHUB_RUN_NUMBER"; fi
+          echo "FILET_VERSION=$V" >> "$GITHUB_ENV"
+
+      - name: Autotest depuis les sources
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m filet --verifier
+
+      - name: Fabrication de Filet.exe
+        run: pyinstaller --noconfirm packaging/windows/filet.spec
+
+      - name: Autotest du programme fabriqué
+        run: |
+          $p = Start-Process -FilePath dist\Filet\Filet.exe -ArgumentList '--verifier', "$PWD\verif.txt" -Wait -PassThru
+          Get-Content verif.txt -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "Autotest en échec (code $($p.ExitCode))" }
+
+      - name: Programme d'installation
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\filet.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup en échec" }
+
+      - name: Test de l'installation silencieuse
+        run: |
+          $setup = (Get-ChildItem packaging\windows\Output\*.exe).FullName
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', "/DIR=$PWD\essai" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installation en échec" }
+          $p = Start-Process -FilePath essai\Filet.exe -ArgumentList '--verifier', "$PWD\verif2.txt" -Wait -PassThru
+          Get-Content verif2.txt -Encoding utf8 | Select-Object -Last 1
+          if ($p.ExitCode -ne 0) { throw "Le programme installé ne fonctionne pas" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Filet-Windows-${{ env.FILET_VERSION }}
+          path: packaging/windows/Output/*.exe
+
+      - name: Publication de la version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = (Get-ChildItem packaging\windows\Output\*.exe).FullName
+          gh release create $env:GITHUB_REF_NAME $setup --title "Filet $env:FILET_VERSION" --notes-file packaging\windows\notes-version.md

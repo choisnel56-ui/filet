@@ -1,6 +1,6 @@
 <p align="center"><img src="icones/filet.svg" width="110" alt="Icône de Filet"></p>
 
-# Filet — analyseur de trafic réseau pour Linux
+# Filet — analyseur de trafic réseau pour Linux et Windows
 
 **Filet** capture les paquets qui circulent sur votre réseau et les affiche de façon
 lisible, en français : qui parle à qui, avec quel protocole, et ce qui se dit.
@@ -34,7 +34,25 @@ apprendre comment fonctionne un réseau.
 |---|---|
 | ![Suivi de flux](captures-ecran/flux-tcp.png) | ![Statistiques](captures-ecran/statistiques.png) |
 
-## Installation
+## Installation sous Windows 10 / 11
+
+1. Ouvrez la page [**Releases**](https://github.com/choisnel56-ui/filet/releases)
+   et téléchargez **Filet-Installation-….exe**.
+2. Lancez-le. Si Windows affiche « Windows a protégé votre ordinateur », cliquez
+   sur **Informations complémentaires** puis **Exécuter quand même** (le
+   programme n'est pas signé numériquement).
+3. Pour capturer le trafic, Filet a besoin du pilote gratuit
+   [**Npcap**](https://npcap.com/#download) : téléchargez « Npcap installer » et
+   gardez les options proposées. L'installateur de Filet vous le propose s'il
+   manque. Sans Npcap, Filet peut quand même ouvrir des fichiers de capture.
+
+Filet apparaît ensuite dans le menu Démarrer (et sur le bureau si vous l'avez
+choisi). Il se désinstalle depuis **Paramètres → Applications**.
+
+Le programme Windows est fabriqué et testé automatiquement par GitHub à chaque
+modification (voir `.github/workflows/windows.yml`).
+
+## Installation sous Linux
 
 Testé sous Debian 13 et Linux Mint (bureau Cinnamon). Il faut Python 3.10 ou plus.
 
@@ -120,7 +138,9 @@ machine, afficher ou masquer un protocole, copier la ligne ou les octets.
 
 | Fichier | Rôle |
 |---|---|
-| `filet/capture.py` | lance `dumpcap` (ou `tcpdump`), lit le flux pcap, ouvre et enregistre les fichiers |
+| `filet/capture.py` | capture : `dumpcap`/`tcpdump` sous Linux, Npcap sous Windows ; ouvre et enregistre les fichiers |
+| `filet/verifier.py` | autotest (`Filet --verifier`) lancé après chaque fabrication |
+| `packaging/windows/` | fabrication de `Filet.exe` (PyInstaller) et de l'installateur (Inno Setup) |
 | `filet/dissect.py` | décode les paquets avec [Scapy](https://scapy.net) : résumés, champs, détails |
 | `filet/filtre.py` | analyseur du langage de filtre d'affichage |
 | `filet/app.py` | interface graphique [Qt for Python (PySide6)](https://doc.qt.io/qtforpython/) |

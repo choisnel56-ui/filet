@@ -1,21 +1,77 @@
-"""Capture en direct (via dumpcap ou tcpdump) et fichiers pcap."""
+"""Capture en direct et fichiers pcap.
+
+Linux   : dumpcap (ou tcpdump) écrit un flux pcap que l'on lit.
+Windows : capture par Scapy à travers le pilote Npcap.
+"""
 
 import os
 import queue
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 
 from .dissect import Record, analyze
 
+IS_WINDOWS = sys.platform == "win32"
+# FILET_BACKEND=scapy force la capture par Scapy (sert aux tests sous Linux)
+USE_SCAPY = IS_WINDOWS or os.environ.get("FILET_BACKEND") == "scapy"
+
+NPCAP_URL = "https://npcap.com/#download"
+NPCAP_MISSING = (
+    "Le pilote de capture Npcap n'est pas installé sur cet ordinateur.\n\n"
+    "Téléchargez-le gratuitement sur npcap.com (bouton « Npcap installer »), "
+    "installez-le avec les options proposées, puis relancez Filet.\n\n"
+    "Sans Npcap, Filet peut quand même ouvrir des fichiers de capture.")
+
+
+def npcap_available() -> bool:
+    if not IS_WINDOWS:
+        return True
+    from scapy.config import conf
+    sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Npcap")
+    return bool(conf.use_pcap) or os.path.exists(os.path.join(sysdir, "wpcap.dll"))
+
 
 def list_interfaces():
+    """Liste de couples (libellé affiché, nom technique)."""
+    if IS_WINDOWS:
+        return _windows_interfaces()
     names = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else []
-    return names + ["any"]
+    return [(n, n) for n in names] + [("any (toutes)", "any")]
+
+
+def _windows_interfaces():
+    out = []
+    try:
+        from scapy.config import conf
+        for itf in conf.ifaces.values():
+            try:
+                if not itf.is_valid():
+                    continue
+            except Exception:
+                pass
+            label = itf.name
+            ip = getattr(itf, "ip", None)
+            if ip:
+                label += f" — {ip}"
+            desc = getattr(itf, "description", "")
+            if desc and desc != itf.name:
+                label += f"  ({desc})"
+            out.append((label, itf.name))
+    except Exception:
+        pass
+    return out
 
 
 def default_interface():
+    if IS_WINDOWS:
+        try:
+            from scapy.config import conf
+            return conf.iface.name
+        except Exception:
+            return ""
     try:
         with open("/proc/net/route") as fh:
             for line in fh.readlines()[1:]:
@@ -37,19 +93,73 @@ def _read_exact(fh, n):
     return buf
 
 
+def _finish(rec):
+    try:
+        analyze(rec)
+    except Exception as exc:  # un paquet mal formé ne doit pas tout arrêter
+        rec.proto, rec.info = "?", f"Erreur de décodage : {exc}"
+    return rec
+
+
 class LiveCapture:
-    """Lance l'outil de capture et décode les paquets dans un fil séparé.
-    Les enregistrements prêts arrivent dans self.queue ; une erreur éventuelle
-    est déposée sous forme de chaîne dans la même file."""
+    """Capture en direct ; les paquets décodés arrivent dans self.queue.
+    Une erreur éventuelle est déposée sous forme de chaîne dans la même file."""
 
     def __init__(self, iface: str, bpf: str = ""):
         self.iface = iface
         self.bpf = bpf.strip()
         self.queue: queue.Queue = queue.Queue()
         self.proc = None
+        self.sniffer = None
+        self._sock = None
         self._stop = False
         self.thread = None
 
+    # ---- Windows : Scapy + Npcap ------------------------------------------
+    def _start_scapy(self):
+        if not npcap_available():
+            raise RuntimeError(NPCAP_MISSING)
+        from scapy.config import conf
+        from scapy.sendrecv import AsyncSniffer
+
+        try:
+            # ouverture immédiate : un filtre invalide ou une interface
+            # inaccessible provoque l'erreur ici, pas dans le fil de capture
+            self._sock = conf.L2listen(iface=self.iface, filter=self.bpf or None)
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            if self.bpf and "filter" in msg.lower():
+                msg = f"Filtre de capture invalide : « {self.bpf} »\n\n{msg}"
+            raise RuntimeError(msg) from exc
+        l2num = conf.l2types.layer2num
+
+        def on_packet(pkt):
+            raw = bytes(pkt)
+            rec = Record(ts=float(pkt.time), raw=raw, linktype=l2num.get(type(pkt), 1),
+                         wirelen=getattr(pkt, "wirelen", None) or len(raw))
+            self.queue.put(_finish(rec))
+
+        self.sniffer = AsyncSniffer(opened_socket=self._sock, prn=on_packet, store=False)
+        self.sniffer.start()
+        self.thread = self.sniffer.thread
+
+    def _stop_scapy(self):
+        if self.sniffer is not None:
+            try:
+                if self.sniffer.running:
+                    self.sniffer.stop(join=True)
+            except Exception:
+                pass
+            exc = getattr(self.sniffer, "exception", None)
+            if exc is not None and not self._stop:
+                self.queue.put(str(exc))
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    # ---- Linux : dumpcap / tcpdump ----------------------------------------
     def command(self):
         if shutil.which("dumpcap"):
             cmd = ["dumpcap", "-i", self.iface, "-w", "-", "-F", "pcap", "-q"]
@@ -58,7 +168,7 @@ class LiveCapture:
             return cmd
         if shutil.which("tcpdump"):
             cmd = ["tcpdump", "-U", "-n", "-w", "-", "-i", self.iface]
-            if os.geteuid() != 0:
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
                 cmd = ["pkexec"] + cmd
             if self.bpf:
                 cmd += [self.bpf]
@@ -67,6 +177,9 @@ class LiveCapture:
                            "Installez-en un : sudo apt install tcpdump")
 
     def start(self):
+        if USE_SCAPY:
+            self._start_scapy()
+            return
         self.proc = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -74,12 +187,20 @@ class LiveCapture:
 
     def stop(self):
         self._stop = True
+        if USE_SCAPY:
+            self._stop_scapy()
+            return
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+
+    def failure(self):
+        """Message d'erreur si la capture s'est arrêtée d'elle-même."""
+        exc = getattr(self.sniffer, "exception", None) if self.sniffer else None
+        return str(exc) if exc is not None and not self._stop else None
 
     @property
     def running(self):
@@ -113,11 +234,7 @@ class LiveCapture:
             if data is None:
                 break
             rec = Record(ts=sec + frac / div, raw=data, linktype=linktype, wirelen=orig)
-            try:
-                analyze(rec)
-            except Exception as exc:  # un paquet mal formé ne doit pas tout arrêter
-                rec.proto, rec.info = "?", f"Erreur de décodage : {exc}"
-            self.queue.put(rec)
+            self.queue.put(_finish(rec))
         if not self._stop and self.proc.poll() not in (None, 0):
             err = self.proc.stderr.read().decode("utf-8", "replace").strip()
             if err:
@@ -151,12 +268,7 @@ def _raw_records(path):
 
 
 def _analyze_all(recs):
-    for rec in recs:
-        try:
-            analyze(rec)
-        except Exception as exc:  # un paquet mal formé ne doit pas tout arrêter
-            rec.proto, rec.info = "?", f"Erreur de décodage : {exc}"
-    return recs
+    return [_finish(rec) for rec in recs]
 
 
 PARALLEL_FROM = 3000   # au-delà, le décodage est réparti sur tous les cœurs

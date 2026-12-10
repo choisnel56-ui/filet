@@ -4,3 +4,6 @@ __pycache__/
 *.pcap
 *.pcapng
 !captures-ecran/demo.pcap
+build/
+dist/
+packaging/windows/Output/

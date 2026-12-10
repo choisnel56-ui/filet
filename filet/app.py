@@ -21,6 +21,14 @@ from .dissect import _DISPLAY, details, tcp_payload
 from .filtre import FIELDS, PROTOCOLS, FilterError, compile_filter
 
 APP_NAME = "Filet"
+
+
+def resource(*parts):
+    """Chemin d'un fichier fourni avec Filet (dossier source ou programme Windows)."""
+    base = getattr(sys, "_MEIPASS", None) or \
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
 PROTO_KEYS = {v: k for k, v in _DISPLAY.items()}
 MAX_BATCH = 4000
 
@@ -388,9 +396,14 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
         self.iface = QComboBox()
-        self.iface.addItems(capture.list_interfaces())
-        self.iface.setCurrentText(capture.default_interface())
-        self.iface.setToolTip("Interface réseau à écouter (« any » = toutes)")
+        self.iface.setMinimumContentsLength(14)
+        self.iface.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        for label, name in capture.list_interfaces():
+            self.iface.addItem(label, name)
+        idx = self.iface.findData(capture.default_interface())
+        if idx >= 0:
+            self.iface.setCurrentIndex(idx)
+        self.iface.setToolTip("Interface réseau à écouter")
         tb.addWidget(QLabel(" Interface : "))
         tb.addWidget(self.iface)
 
@@ -521,7 +534,11 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         self.hexv.clear()
         self.current_file = None
-        cap = capture.LiveCapture(self.iface.currentText(), self.bpf.text())
+        if self.iface.currentData() is None:
+            QMessageBox.critical(self, APP_NAME, capture.NPCAP_MISSING if not
+                                 capture.npcap_available() else "Aucune interface réseau trouvée.")
+            return
+        cap = capture.LiveCapture(self.iface.currentData(), self.bpf.text())
         try:
             cap.start()
         except Exception as exc:
@@ -559,7 +576,10 @@ class MainWindow(QMainWindow):
             self.stop_capture()
             QMessageBox.warning(self, APP_NAME, f"La capture s'est arrêtée :\n\n{error}")
         elif not cap.running and cap.queue.empty():
+            failure = cap.failure()
             self.stop_capture()
+            if failure:
+                QMessageBox.warning(self, APP_NAME, f"La capture s'est arrêtée :\n\n{failure}")
 
     def _take(self, cap, everything=False):
         """Ajoute les paquets en attente ; renvoie le message d'erreur éventuel."""
@@ -860,8 +880,13 @@ def main():
     if tr.load(QLocale("fr_FR"), "qtbase", "_", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(tr)
     app.setDesktopFileName("filet")
-    icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "icones", "filet.svg")
+    if sys.platform == "win32":
+        try:  # icône et regroupement corrects dans la barre des tâches de Windows
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Filet.AnalyseurReseau")
+        except Exception:
+            pass
+    icon = resource("icones", "filet.svg")
     app.setWindowIcon(QIcon(icon) if os.path.exists(icon) else QIcon.fromTheme("filet"))
     win = MainWindow()
     win.show()
