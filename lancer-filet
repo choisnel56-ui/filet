@@ -1,0 +1,4 @@
+#!/bin/sh
+# Lance Filet, l'analyseur réseau
+DIR="$(dirname "$(readlink -f "$0")")"
+PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$DIR/.venv/bin/python" -m filet "$@"

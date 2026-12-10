@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+*.pcap
+*.pcapng
+!captures-ecran/demo.pcap
