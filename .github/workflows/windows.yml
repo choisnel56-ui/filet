@@ -33,6 +33,7 @@ jobs:
       - name: Autotest depuis les sources
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
         run: python -m filet --verifier
 
       - name: Fabrication de Filet.exe
