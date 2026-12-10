@@ -1,11 +1,12 @@
 """Filet — analyseur de trafic réseau : fenêtre principale."""
 
+import bisect
 import os
 import sys
 from collections import Counter, defaultdict
 
 from PySide6.QtCore import (QAbstractTableModel, QLibraryInfo, QLocale, QModelIndex,
-                            QSortFilterProxyModel, Qt, QTimer, QTranslator)
+                            Qt, QTimer, QTranslator)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence,
                            QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QCompleter,
@@ -47,20 +48,45 @@ DEFAULT_COLOR = "#f7f7f7"
 # Modèle de la liste de paquets
 
 class PacketModel(QAbstractTableModel):
+    """Liste des paquets, avec filtre d'affichage et tri faits en Python.
+
+    Le filtre et le tri parcourent la liste en une seule passe Python. On évite
+    ainsi QSortFilterProxyModel, qui rappelle Python pour chaque ligne et chaque
+    comparaison : pendant une capture, chacun de ces centaines de milliers
+    d'appels attend que le fil de capture lâche l'interpréteur, et la fenêtre
+    se figeait plusieurs minutes sur une grosse capture."""
+
     HEADERS = ["N°", "Temps", "Source", "Destination", "Protocole", "Longueur", "Infos"]
+    SORT_KEYS = (lambda r: r.no, lambda r: r.ts, lambda r: r.src, lambda r: r.dst,
+                 lambda r: r.proto, lambda r: r.wirelen, lambda r: r.info)
 
     def __init__(self):
         super().__init__()
-        self.records = []
+        self.records = []     # tous les paquets, dans l'ordre de capture
+        self._rows = []       # paquets affichés, toujours en ordre croissant
+        self.fn = None
+        self.sort_col = 0
+        self.descending = False
         self.t0 = None
         self.colorize = True
         self._brushes = {}
 
+    # ---- accès -------------------------------------------------------------
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.records)
+        return 0 if parent.isValid() else len(self._rows)
 
     def columnCount(self, parent=QModelIndex()):
         return len(self.HEADERS)
+
+    def record_at(self, row):
+        """Paquet affiché à la ligne « row » de la liste."""
+        return self._rows[-1 - row] if self.descending else self._rows[row]
+
+    def visible_records(self):
+        """Paquets affichés, dans l'ordre de capture."""
+        if self.fn is None:
+            return list(self.records)
+        return [r for r in self.records if self._accept(r)]
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
@@ -73,7 +99,7 @@ class PacketModel(QAbstractTableModel):
         return self._brushes[name]
 
     def data(self, index, role=Qt.DisplayRole):
-        r = self.records[index.row()]
+        r = self.record_at(index.row())
         col = index.column()
         if role == Qt.DisplayRole:
             if col == 0:
@@ -89,8 +115,6 @@ class PacketModel(QAbstractTableModel):
             if col == 5:
                 return str(r.wirelen)
             return r.info
-        if role == Qt.UserRole:  # clé de tri
-            return (r.no, r.ts, r.src, r.dst, r.proto, r.wirelen, r.info)[col]
         if role == Qt.BackgroundRole and self.colorize:
             if r.alert:
                 return self._color(ALERT_COLOR)
@@ -101,6 +125,52 @@ class PacketModel(QAbstractTableModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
 
+    # ---- filtre et tri -----------------------------------------------------
+    def _accept(self, r):
+        if self.fn is None:
+            return True
+        try:
+            return bool(self.fn(r))
+        except Exception:
+            return False
+
+    def _key(self):
+        k = self.SORT_KEYS[self.sort_col]
+        return lambda r: (k(r), r.no)
+
+    def _rebuild(self):
+        rows = self.records if self.fn is None else [r for r in self.records if self._accept(r)]
+        if self.sort_col == 0:
+            self._rows = list(rows)       # déjà dans l'ordre des numéros
+        else:
+            self._rows = sorted(rows, key=self._key())
+
+    def _relayout(self):
+        """Recalcule la liste affichée en gardant la sélection et la ligne courante."""
+        self.layoutAboutToBeChanged.emit()
+        old = self.persistentIndexList()
+        kept = [(self.record_at(i.row()), i.column()) if i.row() < len(self._rows) else (None, 0)
+                for i in old]
+        self._rebuild()
+        n = len(self._rows)
+        pos = {id(r): (n - 1 - i if self.descending else i) for i, r in enumerate(self._rows)}
+        new = [self.index(pos[id(r)], c) if r is not None and id(r) in pos else QModelIndex()
+               for r, c in kept]
+        self.changePersistentIndexList(old, new)
+        self.layoutChanged.emit()
+
+    def set_filter(self, fn):
+        self.fn = fn
+        self._relayout()
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        if not 0 <= column < len(self.SORT_KEYS):
+            return
+        self.sort_col = column
+        self.descending = order == Qt.DescendingOrder
+        self._relayout()
+
+    # ---- ajout -------------------------------------------------------------
     def add(self, recs):
         if not recs:
             return
@@ -109,34 +179,32 @@ class PacketModel(QAbstractTableModel):
         n = len(self.records)
         for i, r in enumerate(recs):
             r.no = n + i + 1
-        self.beginInsertRows(QModelIndex(), n, n + len(recs) - 1)
         self.records.extend(recs)
-        self.endInsertRows()
+        new = recs if self.fn is None else [r for r in recs if self._accept(r)]
+        if not new:
+            return
+        if self.sort_col == 0 or not self._rows:
+            if self.sort_col != 0:
+                new = sorted(new, key=self._key())
+            first = 0 if self.descending else len(self._rows)
+            self.beginInsertRows(QModelIndex(), first, first + len(new) - 1)
+            self._rows.extend(new)
+            self.endInsertRows()
+            return
+        key = self._key()
+        for r in new:      # quelques paquets à la fois pendant une capture
+            pos = bisect.bisect_right(self._rows, key(r), key=key)
+            row = len(self._rows) - pos if self.descending else pos
+            self.beginInsertRows(QModelIndex(), row, row)
+            self._rows.insert(pos, r)
+            self.endInsertRows()
 
     def reset(self):
         self.beginResetModel()
         self.records = []
+        self._rows = []
         self.t0 = None
         self.endResetModel()
-
-
-class FilterProxy(QSortFilterProxyModel):
-    def __init__(self):
-        super().__init__()
-        self.fn = None
-        self.setSortRole(Qt.UserRole)
-
-    def set_filter(self, fn):
-        self.fn = fn
-        self.invalidateFilter()
-
-    def filterAcceptsRow(self, row, parent):
-        if self.fn is None:
-            return True
-        try:
-            return bool(self.fn(self.sourceModel().records[row]))
-        except Exception:
-            return False
 
 
 # --------------------------------------------------------------------------
@@ -376,8 +444,6 @@ class MainWindow(QMainWindow):
         self.unsaved = False
 
         self.model = PacketModel()
-        self.proxy = FilterProxy()
-        self.proxy.setSourceModel(self.model)
 
         self._build_ui()
         self.timer = QTimer(self)
@@ -485,7 +551,7 @@ class MainWindow(QMainWindow):
 
         # Liste, détails, octets
         self.table = QTableView()
-        self.table.setModel(self.proxy)
+        self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setSortingEnabled(True)
@@ -655,21 +721,19 @@ class MainWindow(QMainWindow):
         self._update_status()
 
     def _visible_records(self):
-        rows = sorted(self.proxy.mapToSource(self.proxy.index(i, 0)).row()
-                      for i in range(self.proxy.rowCount()))
-        return [self.model.records[r] for r in rows]
+        return self.model.visible_records()
 
     def save_file(self):
         if not self.model.records:
             QMessageBox.information(self, APP_NAME, "Aucun paquet à enregistrer.")
             return
         recs = self.model.records
-        if self.proxy.rowCount() != len(recs):
+        if self.model.rowCount() != len(recs):
             box = QMessageBox(self)
             box.setWindowTitle(APP_NAME)
             box.setText("Quels paquets enregistrer ?")
             b_all = box.addButton(f"Tous ({len(recs)})", QMessageBox.AcceptRole)
-            b_vis = box.addButton(f"Seulement les affichés ({self.proxy.rowCount()})",
+            b_vis = box.addButton(f"Seulement les affichés ({self.model.rowCount()})",
                                   QMessageBox.AcceptRole)
             box.addButton(QMessageBox.Cancel)
             box.exec()
@@ -717,7 +781,7 @@ class MainWindow(QMainWindow):
         except FilterError as exc:
             self.statusBar().showMessage(f"Filtre invalide : {exc}", 6000)
             return
-        self.proxy.set_filter(fn)
+        self.model.set_filter(fn)
         self._update_status()
 
     def set_filter(self, text):
@@ -729,14 +793,14 @@ class MainWindow(QMainWindow):
         idx = self.table.currentIndex()
         if not idx.isValid():
             return None
-        return self.model.records[self.proxy.mapToSource(idx).row()]
+        return self.model.record_at(idx.row())
 
     def _on_select(self, current, _previous):
         self.tree.clear()
         if not current.isValid():
             self.hexv.clear()
             return
-        rec = self.model.records[self.proxy.mapToSource(current).row()]
+        rec = self.model.record_at(current.row())
         self.hexv.show_bytes(rec.raw)
         bold = QFont()
         bold.setBold(True)
@@ -856,7 +920,7 @@ class MainWindow(QMainWindow):
 
     def _update_status(self):
         total = len(self.model.records)
-        shown = self.proxy.rowCount()
+        shown = self.model.rowCount()
         txt = f"Paquets : {total}"
         if shown != total:
             txt += f" · affichés : {shown} ({100 * shown / total:.1f} %)"

@@ -64,8 +64,8 @@ def run(out_path=None):
                  'frame contains "Bonjour"': 1}
         for flt, expected in tests.items():
             w.set_filter(flt)
-            check(f"Filtre « {flt} »", w.proxy.rowCount() == expected,
-                  f"{w.proxy.rowCount()} / {expected}")
+            check(f"Filtre « {flt} »", w.model.rowCount() == expected,
+                  f"{w.model.rowCount()} / {expected}")
         w.set_filter("")
         from .dissect import details
         check("Détails de tous les paquets", all(len(details(r)) >= 2 for r in recs))
